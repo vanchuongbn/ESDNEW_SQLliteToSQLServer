@@ -21,25 +21,34 @@ namespace SyncQueueSQLliteToSQLServer.Services
         private const int BatchSize = 100;
         private const int MaxPayloadBytes = 16 * 1024 * 1024;
 
-        public void StartSyncLoop(int intervalSeconds)
+        public void StartSyncLoop(int intervalSeconds, CancellationToken cancellationToken = default)
         {
             intervalSeconds = Math.Clamp(intervalSeconds, 1, 3600);
             Console.WriteLine($"[INFO] Sync started. Interval: {intervalSeconds}s, batch: {BatchSize}");
             string? lastTime = null;
             string? lastId = null;
-            int failureDelay = intervalSeconds;
+            int failureDelay = Math.Min(300, intervalSeconds);
+            var heartbeat = System.Diagnostics.Stopwatch.StartNew();
+            long totalSynced = 0;
+            long totalFailed = 0;
 
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
                 try
                 {
+                    if (heartbeat.Elapsed >= TimeSpan.FromMinutes(1))
+                    {
+                        using var process = System.Diagnostics.Process.GetCurrentProcess();
+                        Console.WriteLine($"[HEARTBEAT] Synced={totalSynced}; FailedAttempts={totalFailed}; WorkingSetMiB={process.WorkingSet64 / 1048576}; PrivateMiB={process.PrivateMemorySize64 / 1048576}; ManagedMiB={GC.GetTotalMemory(false) / 1048576}");
+                        heartbeat.Restart();
+                    }
                     var pending = GetPendingSyncItems(lastTime, lastId);
                     if (pending.Count == 0)
                     {
                         lastTime = null;
                         lastId = null;
-                        failureDelay = intervalSeconds;
-                        Thread.Sleep(TimeSpan.FromSeconds(intervalSeconds));
+                        failureDelay = Math.Min(300, intervalSeconds);
+                        cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(intervalSeconds));
                         continue;
                     }
 
@@ -47,6 +56,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     int synced = 0;
                     foreach (var item in pending)
                     {
+                        if (cancellationToken.IsCancellationRequested) break;
                         if (TryLoadPayload(item))
                         {
                             try
@@ -74,16 +84,18 @@ namespace SyncQueueSQLliteToSQLServer.Services
                         lastTime = item.CreationTime;
                         lastId = item.Id;
                     }
+                    totalSynced += synced;
+                    totalFailed += failed;
                     Console.WriteLine($"[BATCH] Synced={synced}; Pending retry={failed}");
                     if (failed > 0)
                     {
-                        Thread.Sleep(TimeSpan.FromSeconds(failureDelay));
+                        cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
                         failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                     }
                     else
                     {
-                        failureDelay = intervalSeconds;
-                        Thread.Sleep(100);
+                        failureDelay = Math.Min(300, intervalSeconds);
+                        cancellationToken.WaitHandle.WaitOne(100);
                     }
                 }
                 catch (OutOfMemoryException)
@@ -96,7 +108,8 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"[ERROR] {ex.GetType().Name}: {ex.Message}");
-                    Thread.Sleep(TimeSpan.FromSeconds(failureDelay));
+                    totalFailed++;
+                    cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
                     failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                 }
             }
@@ -173,12 +186,12 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 var paramNames = new List<string>();
                 var parameters = new List<SqlParameter>();
 
-                object idValue = null;
+                object? idValue = null;
 
                 foreach (var prop in data.EnumerateObject())
                 {
-                    string column = $"[{prop.Name}]";
-                    string paramName = $"@{prop.Name}";
+                    string column = QuoteIdentifier(prop.Name);
+                    string paramName = prop.Name == "Id" ? "@Id" : $"@p{parameters.Count}";
 
                     columnNames.Add(column);
                     paramNames.Add(paramName);
@@ -212,7 +225,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                             break;
 
                         case JsonValueKind.String:
-                            string strVal = prop.Value.GetString();
+                            string? strVal = prop.Value.GetString();
                             value = strVal ?? (object)DBNull.Value;
 
                             if (!string.IsNullOrEmpty(strVal) &&
@@ -268,19 +281,19 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     }
                 }
 
-                if (!parameters.Any(p => p.ParameterName == "@Id") && idValue != null)
-                {
-                    parameters.Add(new SqlParameter("@Id", idValue));
-                }
+                if (idValue is null || idValue == DBNull.Value)
+                    throw new InvalidDataException("Payload must contain a non-null Id.");
+                string targetTable = QuoteIdentifier(item.TableName);
 
                 string safeInsert = $@"
-                IF NOT EXISTS (SELECT 1 FROM [{item.TableName}] WHERE Id = @Id)
+                IF NOT EXISTS (SELECT 1 FROM {targetTable} WHERE Id = @Id)
                 BEGIN
-                    INSERT INTO [{item.TableName}] ({string.Join(",", columnNames)})
+                    INSERT INTO {targetTable} ({string.Join(",", columnNames)})
                     VALUES ({string.Join(",", paramNames)})
                 END";
 
                 using var cmd = new SqlCommand(safeInsert, conn);
+                cmd.CommandTimeout = 30;
                 cmd.Parameters.AddRange(parameters.ToArray());
                 cmd.ExecuteNonQuery();
 
@@ -295,6 +308,13 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; {ex.GetType().Name}: {ex.Message}");
                 return false;
             }
+        }
+
+        private static string QuoteIdentifier(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 128)
+                throw new InvalidDataException("Invalid SQL identifier.");
+            return "[" + name.Replace("]", "]]") + "]";
         }
 
         private void MarkAsSynced(string id)
