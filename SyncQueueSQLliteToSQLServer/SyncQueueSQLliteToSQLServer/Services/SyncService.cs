@@ -434,25 +434,9 @@ namespace SyncQueueSQLliteToSQLServer.Services
             {
                 sqlUnavailable = !connected || ex.Class >= 20 || ex.Number is -2 or 53 or 64 or 233 or 10053 or 10054 or 10060;
 
-                // Only INSERT is idempotently acknowledged by an existing target Id.
-                // Never use this shortcut for UPDATE: a duplicate EsdNo on another Id must stay pending.
-                if (operation == "INSERT" && connected && ex.Number is 2601 or 2627 &&
-                    payloadId is not null && payloadId != DBNull.Value)
-                {
-                    try
-                    {
-                        if (TargetRowExists(item.TableName, payloadId))
-                        {
-                            Console.WriteLine($"[SQL DUPLICATE] Queue Id={item.Id}; target Id already exists; acknowledging idempotent INSERT replay.");
-                            return true;
-                        }
-                    }
-                    catch (Exception verifyEx)
-                    {
-                        Console.Error.WriteLine($"[DUPLICATE VERIFY ERROR] Queue Id={item.Id}; Type={verifyEx.GetType().Name}");
-                    }
-                }
-
+                // Keep all SQL constraint conflicts pending. An INSERT replay whose Id already exists
+                // is handled by IF NOT EXISTS on the next attempt; a different-Id EsdNo collision
+                // must never be acknowledged as success.
                 Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Operation={operation}; Number={ex.Number}; Class={ex.Class}; State={ex.State}; Procedure={ex.Procedure}; Line={ex.LineNumber}; ConnectivityOrTimeout={sqlUnavailable}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
@@ -467,17 +451,6 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; Operation={operation}; Type={ex.GetType().Name}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
-        }
-
-        private bool TargetRowExists(string tableName, object idValue)
-        {
-            using var conn = new SqlConnection(_sqlServerConnStr);
-            conn.Open();
-            string table = QuoteTableIdentifier(tableName);
-            using var cmd = new SqlCommand($"SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE [Id] = @Id) THEN 1 ELSE 0 END", conn);
-            cmd.CommandTimeout = 10;
-            cmd.Parameters.AddWithValue("@Id", idValue);
-            return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
         }
 
         private static string SafeSqlMessage(string message)
