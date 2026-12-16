@@ -48,6 +48,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
             var heartbeat = System.Diagnostics.Stopwatch.StartNew();
             long totalSynced = 0;
             long totalFailed = 0;
+            var backlogTimer = System.Diagnostics.Stopwatch.StartNew();
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -59,6 +60,11 @@ namespace SyncQueueSQLliteToSQLServer.Services
                         using var process = System.Diagnostics.Process.GetCurrentProcess();
                         Console.WriteLine($"[HEARTBEAT] Synced={totalSynced}; FailedAttempts={totalFailed}; WorkingSetMiB={process.WorkingSet64 / 1048576}; PrivateMiB={process.PrivateMemorySize64 / 1048576}; ManagedMiB={GC.GetTotalMemory(false) / 1048576}");
                         heartbeat.Restart();
+                    }
+                    if (backlogTimer.Elapsed >= TimeSpan.FromMinutes(5))
+                    {
+                        ReportBacklog();
+                        backlogTimer.Restart();
                     }
                     var pending = GetPendingSyncItems(lastTime, lastId);
                     if (pending.Count == 0)
@@ -72,6 +78,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
 
                     int failed = 0;
                     int synced = 0;
+                    bool sqlUnavailable = false;
                     foreach (var item in pending)
                     {
                         if (cancellationToken.IsCancellationRequested) break;
@@ -80,7 +87,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                         {
                             try
                             {
-                                if (TrySyncToSqlServer(item))
+                                if (TrySyncToSqlServer(item, out sqlUnavailable))
                                 {
                                     MarkAsSynced(item.Id);
                                     synced++;
@@ -99,7 +106,9 @@ namespace SyncQueueSQLliteToSQLServer.Services
                         {
                             failed++;
                         }
-                        // Failed entries remain pending and are retried on the next sweep.
+                        // Stop this batch on connectivity failure; retry the same cursor after backoff.
+                        if (sqlUnavailable) break;
+                        // Other failed entries remain pending and are retried on the next sweep.
                         lastTime = item.CreationTime;
                         lastId = item.Id;
                     }
@@ -131,6 +140,24 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
                     failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                 }
+            }
+        }
+
+        private void ReportBacklog()
+        {
+            // Bounded count: avoid a full COUNT(*) on a large production queue.
+            try
+            {
+                using var conn = new SqliteConnection(_sqliteConnStr);
+                conn.Open();
+                using var cmd = new SqliteCommand("SELECT COUNT(*) FROM (SELECT 1 FROM SyncQueue WHERE IsSynced = 0 LIMIT 10001)", conn);
+                cmd.CommandTimeout = 5;
+                long count = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                Console.WriteLine(count > 10000 ? "[BACKLOG] Pending>=10001" : $"[BACKLOG] Pending={count}");
+            }
+            catch (SqliteException ex)
+            {
+                Console.Error.WriteLine($"[BACKLOG WARN] SQLiteCode={ex.SqliteErrorCode}");
             }
         }
 
@@ -195,12 +222,15 @@ namespace SyncQueueSQLliteToSQLServer.Services
             return true;
         }
 
-        private bool TrySyncToSqlServer(SyncQueueEntry item)
+        private bool TrySyncToSqlServer(SyncQueueEntry item, out bool sqlUnavailable)
         {
+            sqlUnavailable = false;
+            bool connected = false;
             try
             {
                 using var conn = new SqlConnection(_sqlServerConnStr);
                 conn.Open();
+                connected = true;
 
                 using var document = JsonDocument.Parse(item.Payload);
                 var data = document.RootElement;
@@ -326,9 +356,16 @@ namespace SyncQueueSQLliteToSQLServer.Services
             {
                 throw;
             }
+            catch (SqlException ex)
+            {
+                sqlUnavailable = !connected || ex.Class >= 20 || ex.Number is -2 or 53 or 64 or 233 or 10053 or 10054 or 10060;
+                Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Number={ex.Number}; ConnectivityOrTimeout={sqlUnavailable}");
+                return false;
+            }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; {ex.GetType().Name}: {ex.Message}");
+                sqlUnavailable = !connected;
+                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; {ex.GetType().Name}");
                 return false;
             }
         }
