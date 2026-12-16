@@ -46,6 +46,24 @@ namespace SyncQueueSQLliteToSQLServer.Services
             string? lastId = null;
             int failureDelay = Math.Min(300, intervalSeconds);
             var heartbeat = System.Diagnostics.Stopwatch.StartNew();
+            string? progressFile = Environment.GetEnvironmentVariable("ESDNEW_PROGRESS_FILE");
+            void Progress()
+            {
+                if (string.IsNullOrEmpty(progressFile)) return;
+                // Supervisor supplies an isolated per-launch file; update only from the worker thread.
+                File.WriteAllText(progressFile, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            }
+            void Wait(int seconds)
+            {
+                var remaining = TimeSpan.FromSeconds(seconds);
+                while (remaining > TimeSpan.Zero && !cancellationToken.IsCancellationRequested)
+                {
+                    Progress();
+                    var slice = remaining > TimeSpan.FromSeconds(15) ? TimeSpan.FromSeconds(15) : remaining;
+                    if (cancellationToken.WaitHandle.WaitOne(slice)) break;
+                    remaining -= slice;
+                }
+            }
             long totalSynced = 0;
             long totalFailed = 0;
             var backlogTimer = System.Diagnostics.Stopwatch.StartNew();
@@ -54,6 +72,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
             {
                 try
                 {
+                    Progress();
                     if (MemoryLimitReached()) return;
                     if (heartbeat.Elapsed >= TimeSpan.FromMinutes(1))
                     {
@@ -72,7 +91,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                         lastTime = null;
                         lastId = null;
                         failureDelay = Math.Min(300, intervalSeconds);
-                        cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(intervalSeconds));
+                        Wait(intervalSeconds);
                         continue;
                     }
 
@@ -82,6 +101,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     foreach (var item in pending)
                     {
                         if (cancellationToken.IsCancellationRequested) break;
+                        Progress();
                         if (MemoryLimitReached()) return;
                         if (TryLoadPayload(item))
                         {
@@ -117,7 +137,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     Console.WriteLine($"[BATCH] Synced={synced}; Pending retry={failed}; TotalSynced={totalSynced}");
                     if (failed > 0)
                     {
-                        cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
+                        Wait(failureDelay);
                         failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                     }
                     else
@@ -137,7 +157,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 {
                     Console.Error.WriteLine($"[ERROR] {ex.GetType().Name}: {ex.Message}");
                     totalFailed++;
-                    cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
+                    Wait(failureDelay);
                     failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                 }
             }
