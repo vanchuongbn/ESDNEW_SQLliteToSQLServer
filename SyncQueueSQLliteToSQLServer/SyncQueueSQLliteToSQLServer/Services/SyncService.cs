@@ -20,6 +20,23 @@ namespace SyncQueueSQLliteToSQLServer.Services
 
         private const int BatchSize = 100;
         private const int MaxPayloadBytes = 16 * 1024 * 1024;
+        private const long DefaultPrivateLimitMiB = 1024;
+        private static readonly long PrivateLimitMiB = ReadMemoryLimit();
+
+        private static long ReadMemoryLimit()
+        {
+            var raw = Environment.GetEnvironmentVariable("ESDNEW_PRIVATE_LIMIT_MIB");
+            return long.TryParse(raw, out long value) && value >= 256 && value <= 32768 ? value : DefaultPrivateLimitMiB;
+        }
+
+        private static bool MemoryLimitReached()
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            if (process.PrivateMemorySize64 < PrivateLimitMiB * 1048576L) return false;
+            Environment.ExitCode = 4;
+            Console.Error.WriteLine($"[MEMORY GUARD] PrivateMiB={process.PrivateMemorySize64 / 1048576}; LimitMiB={PrivateLimitMiB}; stopping between records.");
+            return true;
+        }
 
         public void StartSyncLoop(int intervalSeconds, CancellationToken cancellationToken = default)
         {
@@ -36,6 +53,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
             {
                 try
                 {
+                    if (MemoryLimitReached()) return;
                     if (heartbeat.Elapsed >= TimeSpan.FromMinutes(1))
                     {
                         using var process = System.Diagnostics.Process.GetCurrentProcess();
@@ -57,6 +75,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     foreach (var item in pending)
                     {
                         if (cancellationToken.IsCancellationRequested) break;
+                        if (MemoryLimitReached()) return;
                         if (TryLoadPayload(item))
                         {
                             try
@@ -86,7 +105,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     }
                     totalSynced += synced;
                     totalFailed += failed;
-                    Console.WriteLine($"[BATCH] Synced={synced}; Pending retry={failed}");
+                    Console.WriteLine($"[BATCH] Synced={synced}; Pending retry={failed}; TotalSynced={totalSynced}");
                     if (failed > 0)
                     {
                         cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(failureDelay));
@@ -124,14 +143,18 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 temp.ExecuteNonQuery();
 
             // Page metadata only; large JSON values are never collected in the list.
-            const string query = @"SELECT Id, TableName, Operation, CreationTime, IsSynced
-                FROM SyncQueue WHERE IsSynced = 0
-                AND (@lastTime IS NULL OR CreationTime > @lastTime
-                    OR (CreationTime = @lastTime AND Id > @lastId))
-                ORDER BY CreationTime, Id LIMIT @batchSize";
+            string query = lastTime is null
+                ? @"SELECT Id, TableName, Operation, CreationTime, IsSynced FROM SyncQueue
+                    WHERE IsSynced = 0 ORDER BY CreationTime, Id LIMIT @batchSize"
+                : @"SELECT Id, TableName, Operation, CreationTime, IsSynced FROM SyncQueue
+                    WHERE IsSynced = 0 AND (CreationTime, Id) > (@lastTime, @lastId)
+                    ORDER BY CreationTime, Id LIMIT @batchSize";
             using var cmd = new SqliteCommand(query, conn);
-            cmd.Parameters.AddWithValue("@lastTime", (object?)lastTime ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@lastId", (object?)lastId ?? DBNull.Value);
+            if (lastTime is not null)
+            {
+                cmd.Parameters.AddWithValue("@lastTime", lastTime);
+                cmd.Parameters.AddWithValue("@lastId", (object?)lastId ?? DBNull.Value);
+            }
             cmd.Parameters.AddWithValue("@batchSize", BatchSize);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
