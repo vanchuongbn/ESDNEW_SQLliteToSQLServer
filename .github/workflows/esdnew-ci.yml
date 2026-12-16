@@ -1,0 +1,42 @@
+name: ESD NEW build and regression
+
+on:
+  push:
+    branches:
+      - feature/esdnew-sync-tool-v2
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "SyncQueueSQLliteToSQLServer/**"
+      - "ops/**"
+      - ".github/workflows/esdnew-ci.yml"
+
+jobs:
+  build-and-regression:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          $project = "SyncQueueSQLliteToSQLServer/SyncQueueSQLliteToSQLServer/SyncQueueSQLliteToSQLServer.csproj"
+          dotnet restore $project
+          if ($LASTEXITCODE -ne 0) { throw "RESTORE FAILED" }
+          dotnet build $project -c Release --no-restore -p:PlatformTarget=x64
+          if ($LASTEXITCODE -ne 0) { throw "RELEASE BUILD FAILED" }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: SQLite queue paging regression
+        run: python ops/Test-QueuePaging.py
