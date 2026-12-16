@@ -246,6 +246,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
         {
             sqlUnavailable = false;
             bool connected = false;
+            object? payloadId = null;
             try
             {
                 using var conn = new SqlConnection(_sqlServerConnStr);
@@ -258,8 +259,6 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 var columnNames = new List<string>();
                 var paramNames = new List<string>();
                 var parameters = new List<SqlParameter>();
-
-                object? idValue = null;
 
                 foreach (var prop in data.EnumerateObject())
                 {
@@ -350,11 +349,11 @@ namespace SyncQueueSQLliteToSQLServer.Services
 
                     if (prop.Name == "Id")
                     {
-                        idValue = value;
+                        payloadId = value;
                     }
                 }
 
-                if (idValue is null || idValue == DBNull.Value)
+                if (payloadId is null || payloadId == DBNull.Value)
                     throw new InvalidDataException("Payload must contain a non-null Id.");
                 string targetTable = QuoteIdentifier(item.TableName);
 
@@ -379,15 +378,56 @@ namespace SyncQueueSQLliteToSQLServer.Services
             catch (SqlException ex)
             {
                 sqlUnavailable = !connected || ex.Class >= 20 || ex.Number is -2 or 53 or 64 or 233 or 10053 or 10054 or 10060;
-                Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Number={ex.Number}; ConnectivityOrTimeout={sqlUnavailable}");
+
+                // A duplicate is acknowledged only when this exact payload Id is already in the target.
+                // A collision on another UNIQUE key remains pending for investigation.
+                if (connected && ex.Number is 2601 or 2627 && payloadId is not null && payloadId != DBNull.Value)
+                {
+                    try
+                    {
+                        if (TargetRowExists(item.TableName, payloadId))
+                        {
+                            Console.WriteLine($"[SQL DUPLICATE] Queue Id={item.Id}; target Id already exists; acknowledging idempotent replay.");
+                            return true;
+                        }
+                    }
+                    catch (Exception verifyEx)
+                    {
+                        Console.Error.WriteLine($"[DUPLICATE VERIFY ERROR] Queue Id={item.Id}; Type={verifyEx.GetType().Name}");
+                    }
+                }
+
+                Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Number={ex.Number}; Class={ex.Class}; State={ex.State}; Procedure={ex.Procedure}; Line={ex.LineNumber}; ConnectivityOrTimeout={sqlUnavailable}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
             catch (Exception ex)
             {
                 sqlUnavailable = !connected;
-                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; {ex.GetType().Name}");
+                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; Type={ex.GetType().Name}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
+        }
+
+        private bool TargetRowExists(string tableName, object idValue)
+        {
+            using var conn = new SqlConnection(_sqlServerConnStr);
+            conn.Open();
+            string table = QuoteIdentifier(tableName);
+            using var cmd = new SqlCommand($"SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE [Id] = @Id) THEN 1 ELSE 0 END", conn);
+            cmd.CommandTimeout = 10;
+            cmd.Parameters.AddWithValue("@Id", idValue);
+            return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+        }
+
+        private static string SafeSqlMessage(string message)
+        {
+            // SQL Server 2627/2601 messages can include actual duplicate key values.
+            string safe = System.Text.RegularExpressions.Regex.Replace(
+                message ?? string.Empty,
+                @"The duplicate key value is \([^\r\n]*?\)\.",
+                "The duplicate key value is [REDACTED].",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return safe.Length <= 400 ? safe : safe.Substring(0, 400);
         }
 
         private static string QuoteIdentifier(string name)
