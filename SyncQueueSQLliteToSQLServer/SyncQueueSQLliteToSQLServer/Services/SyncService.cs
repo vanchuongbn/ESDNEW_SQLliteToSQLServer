@@ -247,26 +247,37 @@ namespace SyncQueueSQLliteToSQLServer.Services
             sqlUnavailable = false;
             bool connected = false;
             object? payloadId = null;
+            string operation = (item.OperationType ?? string.Empty).Trim().ToUpperInvariant();
+
             try
             {
-                using var conn = new SqlConnection(_sqlServerConnStr);
-                conn.Open();
-                connected = true;
-
                 using var document = JsonDocument.Parse(item.Payload);
                 var data = document.RootElement;
+                if (data.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("Queue payload must be a JSON object.");
 
                 var columnNames = new List<string>();
                 var paramNames = new List<string>();
                 var parameters = new List<SqlParameter>();
+                var assignments = new List<string>();
+                var seenColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (var prop in data.EnumerateObject())
                 {
-                    string column = QuoteIdentifier(prop.Name);
-                    string paramName = prop.Name == "Id" ? "@Id" : $"@p{parameters.Count}";
+                    if (!seenColumns.Add(prop.Name))
+                        throw new InvalidDataException($"Duplicate payload column: {prop.Name}");
+
+                    string column = prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase)
+                        ? "[Id]"
+                        : QuoteIdentifier(prop.Name);
+                    string paramName = prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase)
+                        ? "@Id"
+                        : $"@p{parameters.Count}";
 
                     columnNames.Add(column);
                     paramNames.Add(paramName);
+                    if (!prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase))
+                        assignments.Add($"{column} = {paramName}");
 
                     object value;
                     SqlDbType sqlDbType = SqlDbType.NVarChar;
@@ -279,6 +290,16 @@ namespace SyncQueueSQLliteToSQLServer.Services
                                 value = intVal;
                                 sqlDbType = SqlDbType.Int;
                             }
+                            else if (prop.Value.TryGetInt64(out long longVal))
+                            {
+                                value = longVal;
+                                sqlDbType = SqlDbType.BigInt;
+                            }
+                            else if (prop.Value.TryGetDecimal(out decimal decimalVal))
+                            {
+                                value = decimalVal;
+                                sqlDbType = SqlDbType.Decimal;
+                            }
                             else if (prop.Value.TryGetDouble(out double dblVal))
                             {
                                 value = dblVal;
@@ -286,7 +307,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
                             }
                             else
                             {
-                                value = DBNull.Value;
+                                throw new InvalidDataException($"Unsupported numeric value for column {prop.Name}.");
                             }
                             break;
 
@@ -301,31 +322,28 @@ namespace SyncQueueSQLliteToSQLServer.Services
                             value = strVal ?? (object)DBNull.Value;
 
                             if (!string.IsNullOrEmpty(strVal) &&
-                                (prop.Name.ToLower().Contains("time") || prop.Name.ToLower().Contains("date")))
+                                (prop.Name.Contains("time", StringComparison.OrdinalIgnoreCase) ||
+                                 prop.Name.Contains("date", StringComparison.OrdinalIgnoreCase)))
                             {
-                                string rawStr = strVal;
-                                int dotIndex = rawStr.IndexOf('.');
-                                if (dotIndex > 0)
+                                if (!DateTime.TryParse(
+                                    strVal,
+                                    CultureInfo.InvariantCulture,
+                                    DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeLocal,
+                                    out DateTime dtVal))
                                 {
-                                    rawStr = rawStr.Substring(0, dotIndex);
+                                    throw new InvalidDataException($"Invalid date/time value in column {prop.Name}; queue retained.");
                                 }
 
-                                string[] formats =
+                                // SQL Server datetime starts at 1753-01-01. Never coerce sentinel dates
+                                // such as 0001-01-01 into a different business date.
+                                if (dtVal < System.Data.SqlTypes.SqlDateTime.MinValue.Value ||
+                                    dtVal > System.Data.SqlTypes.SqlDateTime.MaxValue.Value)
                                 {
-                                    "yyyy-MM-dd HH:mm:ss",
-                                    "yyyy-MM-ddTHH:mm:ss"
-                                };
+                                    throw new InvalidDataException($"Date/time out of SQL Server datetime range in column {prop.Name}; queue retained.");
+                                }
 
-                                if (DateTime.TryParseExact(rawStr, formats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out DateTime dtVal))
-                                {
-                                    value = dtVal;
-                                    sqlDbType = SqlDbType.DateTime;
-                                    // Preserve existing datetime conversion without verbose logging.
-                                }
-                                else
-                                {
-                                    // Preserve original string when datetime parsing fails.
-                                }
+                                value = dtVal;
+                                sqlDbType = SqlDbType.DateTime;
                             }
                             break;
 
@@ -344,30 +362,72 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     {
                         Value = value ?? DBNull.Value
                     };
-
                     parameters.Add(parameter);
 
-                    if (prop.Name == "Id")
-                    {
+                    if (prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase))
                         payloadId = value;
-                    }
                 }
 
                 if (payloadId is null || payloadId == DBNull.Value)
                     throw new InvalidDataException("Payload must contain a non-null Id.");
-                string targetTable = QuoteIdentifier(item.TableName);
 
-                string safeInsert = $@"
-                IF NOT EXISTS (SELECT 1 FROM {targetTable} WHERE Id = @Id)
-                BEGIN
-                    INSERT INTO {targetTable} ({string.Join(",", columnNames)})
-                    VALUES ({string.Join(",", paramNames)})
-                END";
+                string targetTable = QuoteTableIdentifier(item.TableName);
+                string commandText;
 
-                using var cmd = new SqlCommand(safeInsert, conn);
+                switch (operation)
+                {
+                    case "INSERT":
+                        commandText = $@"
+                            IF NOT EXISTS (SELECT 1 FROM {targetTable} WHERE [Id] = @Id)
+                            BEGIN
+                                INSERT INTO {targetTable} ({string.Join(",", columnNames)})
+                                VALUES ({string.Join(",", paramNames)})
+                            END";
+                        break;
+
+                    case "UPDATE":
+                        if (assignments.Count == 0)
+                            throw new InvalidDataException("UPDATE payload must contain at least one column besides Id.");
+                        commandText = $@"
+                            SET NOCOUNT ON;
+                            IF NOT EXISTS (SELECT 1 FROM {targetTable} WHERE [Id] = @Id)
+                            BEGIN
+                                RAISERROR('UPDATE target row not found; queue retained.', 16, 1);
+                                RETURN;
+                            END;
+                            UPDATE {targetTable}
+                            SET {string.Join(",", assignments)}
+                            WHERE [Id] = @Id;
+                            IF @@ROWCOUNT = 0
+                            BEGIN
+                                RAISERROR('UPDATE target row disappeared; queue retained.', 16, 1);
+                                RETURN;
+                            END;";
+                        break;
+
+                    case "DELETE":
+                        commandText = $"DELETE FROM {targetTable} WHERE [Id] = @Id;";
+                        break;
+
+                    default:
+                        throw new InvalidDataException($"Unsupported queue operation '{item.OperationType}'; expected INSERT, UPDATE or DELETE.");
+                }
+
+                using var conn = new SqlConnection(_sqlServerConnStr);
+                conn.Open();
+                connected = true;
+
+                using var cmd = new SqlCommand(commandText, conn);
                 cmd.CommandTimeout = 30;
                 cmd.Parameters.AddRange(parameters.ToArray());
                 cmd.ExecuteNonQuery();
+
+                if (operation == "DELETE")
+                    Console.WriteLine($"[SQL DELETE] Queue Id={item.Id}; target Id={payloadId}; delete is idempotent.");
+                else if (operation == "UPDATE")
+                    Console.WriteLine($"[SQL UPDATE] Queue Id={item.Id}; target Id={payloadId}; updated.");
+                else if (operation == "INSERT")
+                    Console.WriteLine($"[SQL INSERT] Queue Id={item.Id}; target Id={payloadId}; inserted or already present.");
 
                 return true;
             }
@@ -379,15 +439,16 @@ namespace SyncQueueSQLliteToSQLServer.Services
             {
                 sqlUnavailable = !connected || ex.Class >= 20 || ex.Number is -2 or 53 or 64 or 233 or 10053 or 10054 or 10060;
 
-                // A duplicate is acknowledged only when this exact payload Id is already in the target.
-                // A collision on another UNIQUE key remains pending for investigation.
-                if (connected && ex.Number is 2601 or 2627 && payloadId is not null && payloadId != DBNull.Value)
+                // Only INSERT is idempotently acknowledged by an existing target Id.
+                // Never use this shortcut for UPDATE: a duplicate EsdNo on another Id must stay pending.
+                if (operation == "INSERT" && connected && ex.Number is 2601 or 2627 &&
+                    payloadId is not null && payloadId != DBNull.Value)
                 {
                     try
                     {
                         if (TargetRowExists(item.TableName, payloadId))
                         {
-                            Console.WriteLine($"[SQL DUPLICATE] Queue Id={item.Id}; target Id already exists; acknowledging idempotent replay.");
+                            Console.WriteLine($"[SQL DUPLICATE] Queue Id={item.Id}; target Id already exists; acknowledging idempotent INSERT replay.");
                             return true;
                         }
                     }
@@ -397,13 +458,18 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     }
                 }
 
-                Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Number={ex.Number}; Class={ex.Class}; State={ex.State}; Procedure={ex.Procedure}; Line={ex.LineNumber}; ConnectivityOrTimeout={sqlUnavailable}; Detail={SafeSqlMessage(ex.Message)}");
+                Console.Error.WriteLine($"[SQL ERROR] Queue Id={item.Id}; Operation={operation}; Number={ex.Number}; Class={ex.Class}; State={ex.State}; Procedure={ex.Procedure}; Line={ex.LineNumber}; ConnectivityOrTimeout={sqlUnavailable}; Detail={SafeSqlMessage(ex.Message)}");
+                return false;
+            }
+            catch (InvalidDataException ex)
+            {
+                Console.Error.WriteLine($"[VALIDATION ERROR] Queue Id={item.Id}; Operation={operation}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
             catch (Exception ex)
             {
                 sqlUnavailable = !connected;
-                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; Type={ex.GetType().Name}; Detail={SafeSqlMessage(ex.Message)}");
+                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; Operation={operation}; Type={ex.GetType().Name}; Detail={SafeSqlMessage(ex.Message)}");
                 return false;
             }
         }
@@ -412,7 +478,7 @@ namespace SyncQueueSQLliteToSQLServer.Services
         {
             using var conn = new SqlConnection(_sqlServerConnStr);
             conn.Open();
-            string table = QuoteIdentifier(tableName);
+            string table = QuoteTableIdentifier(tableName);
             using var cmd = new SqlCommand($"SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE [Id] = @Id) THEN 1 ELSE 0 END", conn);
             cmd.CommandTimeout = 10;
             cmd.Parameters.AddWithValue("@Id", idValue);
@@ -428,6 +494,18 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 "The duplicate key value is [REDACTED].",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             return safe.Length <= 400 ? safe : safe.Substring(0, 400);
+        }
+
+        private static string QuoteTableIdentifier(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                throw new InvalidDataException("Invalid SQL table name.");
+
+            var parts = name.Split('.');
+            if (parts.Length < 1 || parts.Length > 2 || parts.Any(string.IsNullOrWhiteSpace))
+                throw new InvalidDataException("Invalid SQL table name; only Table or Schema.Table is allowed.");
+
+            return string.Join(".", parts.Select(QuoteIdentifier));
         }
 
         private static string QuoteIdentifier(string name)
