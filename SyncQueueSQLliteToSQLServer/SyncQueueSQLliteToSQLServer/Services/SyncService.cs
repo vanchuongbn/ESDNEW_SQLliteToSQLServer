@@ -18,46 +18,108 @@ namespace SyncQueueSQLliteToSQLServer.Services
             _sqlServerConnStr = sqlServerConnStr;
         }
 
+        private const int BatchSize = 100;
+        private const int MaxPayloadBytes = 16 * 1024 * 1024;
+
         public void StartSyncLoop(int intervalSeconds)
         {
-            Console.WriteLine($"[INFO] Sync started. Interval: {intervalSeconds}s");
+            intervalSeconds = Math.Clamp(intervalSeconds, 1, 3600);
+            Console.WriteLine($"[INFO] Sync started. Interval: {intervalSeconds}s, batch: {BatchSize}");
+            string? lastTime = null;
+            string? lastId = null;
+            int failureDelay = intervalSeconds;
 
             while (true)
             {
                 try
                 {
-                    var pending = GetPendingSyncItems();
+                    var pending = GetPendingSyncItems(lastTime, lastId);
+                    if (pending.Count == 0)
+                    {
+                        lastTime = null;
+                        lastId = null;
+                        failureDelay = intervalSeconds;
+                        Thread.Sleep(TimeSpan.FromSeconds(intervalSeconds));
+                        continue;
+                    }
 
+                    int failed = 0;
+                    int synced = 0;
                     foreach (var item in pending)
                     {
-                        Console.WriteLine($"[SYNC] {item.TableName} - {item.OperationType}");
-
-                        if (TrySyncToSqlServer(item))
+                        if (TryLoadPayload(item))
                         {
-                            MarkAsSynced(item.Id);
+                            try
+                            {
+                                if (TrySyncToSqlServer(item))
+                                {
+                                    MarkAsSynced(item.Id);
+                                    synced++;
+                                }
+                                else
+                                {
+                                    failed++;
+                                }
+                            }
+                            finally
+                            {
+                                item.Payload = string.Empty;
+                            }
                         }
+                        else
+                        {
+                            failed++;
+                        }
+                        // Failed entries remain pending and are retried on the next sweep.
+                        lastTime = item.CreationTime;
+                        lastId = item.Id;
                     }
+                    Console.WriteLine($"[BATCH] Synced={synced}; Pending retry={failed}");
+                    if (failed > 0)
+                    {
+                        Thread.Sleep(TimeSpan.FromSeconds(failureDelay));
+                        failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
+                    }
+                    else
+                    {
+                        failureDelay = intervalSeconds;
+                        Thread.Sleep(100);
+                    }
+                }
+                catch (OutOfMemoryException)
+                {
+                    // Do not repeatedly attempt allocations in an exhausted process.
+                    Environment.ExitCode = 1;
+                    Console.Error.WriteLine("[FATAL] Out of memory. Sync stopped; unconfirmed entries remain pending.");
+                    return;
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine("[ERROR] " + ex.Message);
+                    Console.Error.WriteLine($"[ERROR] {ex.GetType().Name}: {ex.Message}");
+                    Thread.Sleep(TimeSpan.FromSeconds(failureDelay));
+                    failureDelay = Math.Min(300, Math.Max(1, failureDelay) * 2);
                 }
-
-                Thread.Sleep(intervalSeconds * 1000);
             }
         }
 
-        private List<SyncQueueEntry> GetPendingSyncItems()
+        private List<SyncQueueEntry> GetPendingSyncItems(string? lastTime, string? lastId)
         {
-            var list = new List<SyncQueueEntry>();
-
+            var list = new List<SyncQueueEntry>(BatchSize);
             using var conn = new SqliteConnection(_sqliteConnStr);
             conn.Open();
+            using (var temp = new SqliteCommand("PRAGMA temp_store = FILE;", conn))
+                temp.ExecuteNonQuery();
 
-            string query = @"SELECT Id, TableName, Operation, Payload, CreationTime, IsSynced
-                             FROM SyncQueue WHERE IsSynced = 0 ORDER BY CreationTime";
-
+            // Page metadata only; large JSON values are never collected in the list.
+            const string query = @"SELECT Id, TableName, Operation, CreationTime, IsSynced
+                FROM SyncQueue WHERE IsSynced = 0
+                AND (@lastTime IS NULL OR CreationTime > @lastTime
+                    OR (CreationTime = @lastTime AND Id > @lastId))
+                ORDER BY CreationTime, Id LIMIT @batchSize";
             using var cmd = new SqliteCommand(query, conn);
+            cmd.Parameters.AddWithValue("@lastTime", (object?)lastTime ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@lastId", (object?)lastId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@batchSize", BatchSize);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -66,13 +128,35 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     Id = reader.GetString(0),
                     TableName = reader.GetString(1),
                     OperationType = reader.GetString(2),
-                    Payload = reader.GetString(3),
-                    CreationTime = reader.GetString(4),
-                    IsSynced = reader.GetInt32(5)
+                    Payload = string.Empty,
+                    CreationTime = reader.GetString(3),
+                    IsSynced = reader.GetInt32(4)
                 });
             }
-
             return list;
+        }
+
+        private bool TryLoadPayload(SyncQueueEntry item)
+        {
+            using var conn = new SqliteConnection(_sqliteConnStr);
+            conn.Open();
+            // The byte limit is evaluated by SQLite before returning the value to .NET.
+            const string query = @"SELECT CASE WHEN length(CAST(Payload AS BLOB)) <= @maxBytes
+                THEN Payload ELSE NULL END
+                FROM SyncQueue WHERE Id = @id AND IsSynced = 0";
+            using var cmd = new SqliteCommand(query, conn);
+            cmd.Parameters.AddWithValue("@id", item.Id);
+            cmd.Parameters.AddWithValue("@maxBytes", MaxPayloadBytes);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read())
+                return false;
+            if (reader.IsDBNull(0))
+            {
+                Console.Error.WriteLine($"[WARN] Queue Id={item.Id}: empty or oversized payload; left pending for review.");
+                return false;
+            }
+            item.Payload = reader.GetString(0);
+            return true;
         }
 
         private bool TrySyncToSqlServer(SyncQueueEntry item)
@@ -82,9 +166,8 @@ namespace SyncQueueSQLliteToSQLServer.Services
                 using var conn = new SqlConnection(_sqlServerConnStr);
                 conn.Open();
 
-                File.AppendAllText("log.txt", $"[PAYLOAD RAW] {item.Payload}{Environment.NewLine}");
-
-                var data = JsonDocument.Parse(item.Payload).RootElement;
+                using var document = JsonDocument.Parse(item.Payload);
+                var data = document.RootElement;
 
                 var columnNames = new List<string>();
                 var paramNames = new List<string>();
@@ -152,11 +235,11 @@ namespace SyncQueueSQLliteToSQLServer.Services
                                 {
                                     value = dtVal;
                                     sqlDbType = SqlDbType.DateTime;
-                                    Console.WriteLine($"[DATETIME FIXED] Parsed: {dtVal:yyyy-MM-dd HH:mm:ss}");
+                                    // Preserve existing datetime conversion without verbose logging.
                                 }
                                 else
                                 {
-                                    Console.WriteLine($"[WARN] Không parse được datetime: {strVal}");
+                                    // Preserve original string when datetime parsing fails.
                                 }
                             }
                             break;
@@ -197,22 +280,19 @@ namespace SyncQueueSQLliteToSQLServer.Services
                     VALUES ({string.Join(",", paramNames)})
                 END";
 
-                Console.WriteLine("[SQL] " + safeInsert);
-                foreach (var p in parameters)
-                {
-                    Console.WriteLine($"  >> {p.ParameterName} = {p.Value} ({p.SqlDbType})");
-                }
-
                 using var cmd = new SqlCommand(safeInsert, conn);
                 cmd.Parameters.AddRange(parameters.ToArray());
                 cmd.ExecuteNonQuery();
 
                 return true;
             }
+            catch (OutOfMemoryException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                Console.WriteLine("[SYNC ERROR] " + ex.Message);
-                File.AppendAllText("log.txt", $"[SYNC ERROR] {ex.Message}{Environment.NewLine}");
+                Console.Error.WriteLine($"[SYNC ERROR] Queue Id={item.Id}; {ex.GetType().Name}: {ex.Message}");
                 return false;
             }
         }
@@ -222,8 +302,9 @@ namespace SyncQueueSQLliteToSQLServer.Services
             using var conn = new SqliteConnection(_sqliteConnStr);
             conn.Open();
 
-            string sql = $"UPDATE SyncQueue SET IsSynced = 1 WHERE Id = '{id}'";
+            const string sql = "UPDATE SyncQueue SET IsSynced = 1 WHERE Id = @id AND IsSynced = 0";
             using var cmd = new SqliteCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@id", id);
             cmd.ExecuteNonQuery();
         }
     }
