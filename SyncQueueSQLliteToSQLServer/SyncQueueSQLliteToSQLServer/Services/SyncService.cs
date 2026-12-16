@@ -264,6 +264,11 @@ namespace SyncQueueSQLliteToSQLServer.Services
 
                 foreach (var prop in data.EnumerateObject())
                 {
+                    // DELETE is keyed only by Id. Ignore unrelated payload fields so a stale date
+                    // or other unused value cannot block an otherwise safe idempotent deletion.
+                    if (operation == "DELETE" && !prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     if (!seenColumns.Add(prop.Name))
                         throw new InvalidDataException($"Duplicate payload column: {prop.Name}");
 
