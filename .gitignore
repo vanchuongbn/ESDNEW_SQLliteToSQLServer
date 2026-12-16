@@ -1,0 +1,14 @@
+﻿**/bin/
+**/obj/
+**/.vs/
+*.db
+*.db-*
+*.sqlite*
+*.db3
+*.log
+*.bak
+*.pfx
+*.snk
+*.env
+appsettings.*.json
+**/packages/
