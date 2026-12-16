@@ -33,7 +33,7 @@ function Stop-TestChild {
 }
 function Start-TestChild {
     $tag=[Guid]::NewGuid().ToString('N')
-    $script:child=Start-Process -FilePath (Join-Path $pkg $exeName) -WorkingDirectory $work -RedirectStandardOutput (Join-Path $work "$tag.out") -RedirectStandardError (Join-Path $work "$tag.err") -PassThru
+    $script:child=Start-Process -FilePath (Join-Path $work $exeName) -WorkingDirectory $work -RedirectStandardOutput (Join-Path $work "$tag.out") -RedirectStandardError (Join-Path $work "$tag.err") -PassThru
 }
 function Pending {
     $value=& python -c "import sqlite3,sys; from contextlib import closing; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT COUNT(*) FROM SyncQueue WHERE IsSynced=0').fetchone()[0]); c.close()" $sqlite
@@ -54,6 +54,8 @@ function Wait-Drain {
     throw 'Drain timed out'
 }
 try{
+    # Isolate executable and configuration even when .NET resolves files relative to AppContext.BaseDirectory.
+    Get-ChildItem -LiteralPath $pkg -Force | Where-Object {$_.Name -notlike 'appsettings*.json' -and $_.Name -ne 'ESDNEW-logs'} | Copy-Item -Destination $work -Recurse -Force
     $conn.Open()
     if((Query 'SELECT DB_NAME()' -Scalar) -ne 'ESDNEW_TEST'){throw 'Unexpected connected database'}
     Query "CREATE TABLE dbo.[$table] (Id nvarchar(64) NOT NULL PRIMARY KEY, Value nvarchar(100) NULL)"
