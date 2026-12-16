@@ -316,10 +316,15 @@ namespace SyncQueueSQLliteToSQLServer.Services
                             string? strVal = prop.Value.GetString();
                             value = strVal ?? (object)DBNull.Value;
 
-                            if (!string.IsNullOrEmpty(strVal) &&
-                                (prop.Name.Contains("time", StringComparison.OrdinalIgnoreCase) ||
-                                 prop.Name.Contains("date", StringComparison.OrdinalIgnoreCase)))
+                            if (prop.Name.Contains("time", StringComparison.OrdinalIgnoreCase) ||
+                                prop.Name.Contains("date", StringComparison.OrdinalIgnoreCase))
                             {
+                                if (string.IsNullOrWhiteSpace(strVal))
+                                {
+                                    value = DBNull.Value;
+                                    break;
+                                }
+
                                 if (!DateTime.TryParse(
                                     strVal,
                                     CultureInfo.InvariantCulture,
