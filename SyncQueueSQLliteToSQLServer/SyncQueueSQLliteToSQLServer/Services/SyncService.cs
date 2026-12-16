@@ -295,11 +295,6 @@ namespace SyncQueueSQLliteToSQLServer.Services
                                 value = longVal;
                                 sqlDbType = SqlDbType.BigInt;
                             }
-                            else if (prop.Value.TryGetDecimal(out decimal decimalVal))
-                            {
-                                value = decimalVal;
-                                sqlDbType = SqlDbType.Decimal;
-                            }
                             else if (prop.Value.TryGetDouble(out double dblVal))
                             {
                                 value = dblVal;
